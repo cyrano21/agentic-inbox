@@ -9,6 +9,8 @@ import type { SQL } from "drizzle-orm";
 import * as schema from "../db/schema";
 import { Folders } from "../../shared/folders";
 import type { Env } from "../types";
+import { readDigestSnapshot, runDailyDigest } from "../lib/daily-digest";
+import { sendEmail } from "../email-sender";
 import { applyMigrations, mailboxMigrations } from "./migrations";
 
 /**
@@ -107,6 +109,34 @@ export class MailboxDO extends DurableObject<Env> {
 		super(state, env);
 		this.db = drizzle(this.ctx.storage, { schema });
 		applyMigrations(this.ctx.storage.sql, mailboxMigrations, this.ctx.storage);
+	}
+
+	private digestRunning = false;
+
+	async deliverDailyDigest(mailbox: string, cutoff: number) {
+		const to = this.env.SUMMARY_TO;
+		if (!to || !Number.isSafeInteger(cutoff) || cutoff <= 0 || cutoff > Date.now()) return;
+		if (this.digestRunning) return;
+		this.digestRunning = true;
+		const key = "daily-digest-cutoff-v1";
+		try {
+			await runDailyDigest({
+				loadCursor: () => this.ctx.storage.get<number>(key),
+				saveCursor: (value) => this.ctx.storage.put(key, value),
+				read: (since, until) => readDigestSnapshot(
+					<Row extends Record<string, string | number | null>>(query: string, ...params: (string | number)[]) =>
+						this.ctx.storage.sql.exec<Row>(query, ...params).toArray(),
+					Folders.INBOX, since, until,
+				),
+				send: async (message) => {
+					await sendEmail(this.env.EMAIL, {
+						...message, to, from: { email: mailbox, name: "Agent Orchidy" },
+					});
+				},
+			}, mailbox, cutoff);
+		} finally {
+			this.digestRunning = false;
+		}
 	}
 
 	// ── Email CRUD (Drizzle) ───────────────────────────────────────

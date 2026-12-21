@@ -3,7 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 import { createOpenAI } from "@ai-sdk/openai";
-import { generateText } from "ai";
+import { generateText, type LanguageModel } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import type { Env } from "../types";
 
@@ -50,7 +50,7 @@ function resolveProvider(env: Env) {
 	};
 }
 
-export async function getChatModelAsync(env: Env) {
+export async function getChatModelAsync(env: Env): Promise<LanguageModel> {
 	return resolveProvider(env).model;
 }
 

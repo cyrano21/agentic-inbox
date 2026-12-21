@@ -6,9 +6,7 @@ import { routeAgentRequest } from "agents";
 import { Hono } from "hono";
 import { jwtVerify, createRemoteJWKSet } from "jose";
 import { createRequestHandler } from "react-router";
-import { app as apiApp, receiveEmail, retryOnDoReset } from "./index";
-import { sendEmail } from "./email-sender";
-import { Folders } from "../shared/folders";
+import { app as apiApp, receiveEmail } from "./index";
 import { EmailMCP } from "./mcp";
 import type { Env } from "./types";
 
@@ -110,55 +108,34 @@ app.all("*", (c) => {
 });
 
 // Export the Hono app as the default export with an email handler
-// [03] Résumé quotidien : chaque matin, liste des e-mails non lus envoyée à SUMMARY_TO.
-async function dailyDigest(env: Env, ctx: ExecutionContext) {
-	const summaryTo = (env as { SUMMARY_TO?: string }).SUMMARY_TO;
-	if (!summaryTo) {
-		console.log("Digest skipped: SUMMARY_TO not set");
-		return;
-	}
-	const listing = await env.BUCKET.list({ prefix: "mailboxes/" });
-	for (const obj of listing.objects) {
-		const mailboxId = obj.key.replace(/^mailboxes\//, "").replace(/\.json$/, "");
-		try {
-			const stub = env.MAILBOX.get(env.MAILBOX.idFromName(mailboxId));
-			const emails = (await retryOnDoReset(() =>
-				stub.getEmails({ folder: Folders.INBOX, limit: 50, page: 1, sortColumn: "date", sortDirection: "DESC" }),
-			)) as Array<{ subject?: string | null; sender?: string | null; read?: boolean }>;
-			const unread = (emails || []).filter((e) => !e.read);
-			if (unread.length === 0) {
-				console.log(`Digest ${mailboxId}: no unread emails`);
-				continue;
+// Use the cron cutoff, not the invocation time: rerunning a slot keeps the same window.
+async function dailyDigest(env: Env, cutoff: number) {
+	if (!env.SUMMARY_TO) return;
+	let cursor: string | undefined;
+	do {
+		const page = await env.BUCKET.list({ prefix: "mailboxes/", cursor });
+		for (const { key } of page.objects) {
+			const mailbox = /^mailboxes\/([^/]+)\.json$/.exec(key)?.[1];
+			if (!mailbox) continue;
+			try {
+				const stub = env.MAILBOX.get(env.MAILBOX.idFromName(mailbox));
+				await stub.deliverDailyDigest(mailbox, cutoff);
+			} catch {
+				console.error("Daily digest failed for one mailbox; window retained for retry");
 			}
-			const lines = unread.map(
-				(e, i) => `${i + 1}. ${e.subject || "(sans objet)"} — de ${e.sender || "?"}`,
-			);
-			const text =
-				`Bonjour !\n\nVoici votre résumé quotidien de ${mailboxId}:\n\n` +
-				lines.join("\n") +
-				`\n\nTotal : ${unread.length} e-mail(s) non lu(s).` +
-				`\n\n→ Ouvrez l'app : https://agentic-inbox.louiscyrano.workers.dev`;
-			await sendEmail(env.EMAIL, {
-				to: summaryTo,
-				from: { email: mailboxId, name: "Agent Orchidy" },
-				subject: `☀️ Résumé quotidien — ${unread.length} e-mail(s) non lu(s)`,
-				text,
-			});
-			console.log(`Digest ${mailboxId}: summary sent (${unread.length} unread) → ${summaryTo}`);
-		} catch (e) {
-			console.error(`Digest error for ${mailboxId}:`, (e as Error).message);
 		}
-	}
+		cursor = page.truncated ? page.cursor : undefined;
+	} while (cursor);
 }
 
 export default {
 	fetch: app.fetch,
 	async scheduled(
-		_event: unknown,
+		event: ScheduledController,
 		env: Env,
 		ctx: ExecutionContext,
 	) {
-		ctx.waitUntil(dailyDigest(env, ctx));
+		ctx.waitUntil(dailyDigest(env, event.scheduledTime));
 	},
 	async email(
 		event: { raw: ReadableStream; rawSize: number },
